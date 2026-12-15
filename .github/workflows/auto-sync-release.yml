@@ -51,6 +51,7 @@ jobs:
           ref: main
           fetch-depth: 1
           persist-credentials: true
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
       - name: Mirror upstream on SHA change
         id: mirror
         shell: bash
