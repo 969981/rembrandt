@@ -36,6 +36,9 @@ done
 # Bring in the full upstream tree, then restore the local CI controls.
 # This creates a normal descendant commit, never a forced rewrite.
 git read-tree --reset -u FETCH_HEAD
+# Keep the complete locally controlled workflow directory. Upstream workflow
+# changes must be reviewed separately, not imported by the mirror token.
+git restore --source=HEAD --staged --worktree -- .github/workflows
 for file in "${CONTROL[@]}"; do
   mkdir -p "$(dirname "$file")"
   cp "$overlay/$file" "$file"
@@ -43,6 +46,10 @@ done
 mkdir -p "$(dirname "$STATUS")"
 printf '%s\n' "$source_sha" > "$STATUS"
 git add -A
+if ! git diff --cached --quiet -- .github/workflows; then
+  echo "::error::Mirror attempted to change local workflow files."
+  exit 1
+fi
 if ! git diff --cached --quiet; then
   git commit -m "chore(mirror): sync Rembrandt upstream (${source_sha:0:12})"
   git push origin HEAD:main
