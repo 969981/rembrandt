@@ -96,6 +96,12 @@ export function hueToOkDir(deg) {
 // exposure than metering (applied as decode gain), and a hue twist that turns violet-leaning blues
 // toward cyan, as camera looks and profiles do (blue light otherwise renders purple).
 export const RAW_EV = 1.4;
+// The decode gain of a RAW: the base look plus the camera's DNG baseline exposure (a nonsense
+// baseline is set to 0 in `meta`). Both decoders, native and WebAssembly, use it.
+export function rawGain(meta) {
+  if (!(meta.baselineExposure > -20 && meta.baselineExposure < 20)) meta.baselineExposure = 0;
+  return 2 ** (RAW_EV + meta.baselineExposure);
+}
 // Chroma of the base look. The RGB tone curve (sceneTone) matches Camera Raw's colourfulness on
 // charts, which runs about a quarter above the cameras' own JPEGs on real scenes; this brings RAWs to
 // a little above the camera JPEG (Sony, Canon), which is what people compare them with.
@@ -119,7 +125,8 @@ export function rawLook(rgb2020) {
 // brightness shifts, with saturation rolling off near white. The look follows RAWmakase Color
 // (src/camera_profiles/open.rs, MIT licence, © RAWmakase contributors; see NOTICE.md): HSV in linear
 // ProPhoto RGB, value on the sRGB-encoded scale, applied here to the display colour.
-export const PROFILES = { standard: 'Rembrandt Standard', color: 'Rembrandt Color' };
+// camera: Rembrandt Color with the look of the camera's own JPEG of the photo on top (camera-match.js).
+export const PROFILES = { camera: 'Camera Matching', color: 'Rembrandt Color', standard: 'Rembrandt Standard' };
 // Linear sRGB <-> ProPhoto RGB (with Bradford D65 <-> D50), as RAWmakase uses.
 const SRGB_TO_PRO = [[0.529345, 0.330072, 0.140583], [0.098374, 0.873462, 0.028164], [0.016883, 0.117673, 0.865444]];
 export const REC2020_TO_PRO = matmul(SRGB_TO_PRO, REC2020_TO_SRGB);

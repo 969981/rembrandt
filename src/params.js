@@ -46,7 +46,8 @@ export function defaultParams(aspect = 1.5) {
     // Reshape: Liquify strokes and face sculpting (src/warp.js), before spot removal.
     warp: { strokes: [], eyes: 0, face: 0, nose: 0, smile: 0, faces: null },
     // Profile (RAWs): 'color' (Rembrandt Color) or 'standard' (Rembrandt Standard); see PROFILES in color.js.
-    profile: 'color',
+    // RAWs: look like the camera's own JPEG of the shot (a new photo's default); 'color', 'standard'.
+    profile: 'camera',
     // Match my camera: the camera's own colour, learned from its JPEGs (src/camera-match.js). RAWs only.
     cameraLook: false,
     // Look (looks.js): a built-in film look ('film:…') or an imported .cube ('cube:…'), on display colour.
@@ -88,7 +89,7 @@ export const GROUPS = {
   refocus: ['ai.refocus'],
   lens: ['ai.blur'],
   background: ['ai.bg'],
-  enhance: ['ai.enhance'], relight: ['ai.relight'], light: ['ai.light'], sky: ['ai.sky'], atmos: ['ai.atmos'], rays: ['ai.rays'], skin: ['ai.skin'], motion: ['ai.motion'],
+  enhance: ['ai.enhance'], relight: ['ai.relight'], studio: ['ai.light'], sky: ['ai.sky'], atmos: ['ai.atmos'], rays: ['ai.rays'], skin: ['ai.skin'], motion: ['ai.motion'],
   masks: ['masks'],
 };
 
