@@ -5,9 +5,7 @@ import { planName, isPaid } from './pricing.js';
 import { gated, updateGate } from './hosted-gate.js';
 import { readLensProfile } from './lens.js';
 import { lensfunProfile } from './lensfun.js';
-import { isMobileApp, isTouch } from './platform.js';
-import { refreshUnlock, isUnlocked } from './unlock.js';
-import { syncStoreSubscriptions } from './subscriptions.js';
+import { isTouch } from './platform.js';
 import { initTheme, onThemeChange, cssRGB } from './theme.js';
 import { localAdjustments } from './local-adjust.js';
 import { ai, detectFaces } from './ai/ai.js';
@@ -17,7 +15,7 @@ import { lensPass, setBackgroundImage, hasBackgroundImage, quality as lensQualit
 import { refocusPass, refocusActive } from './ai/refocus.js';
 import { studioPass, motionPass } from './ai/studio.js';
 import { buildAIPanel } from './ai/panel-ai.js';
-import { decodeFile, decodeCameraJpeg, sampleData, thumbnail, ACCEPT, RAW_EXT } from './loader.js';
+import { decodeFile, decodeCameraJpeg, jpegPixels, sampleData, thumbnail, ACCEPT, RAW_EXT } from './loader.js';
 import { decodeRawLinear, developAhead, readNativeFile } from './pixel-channel.js';
 import * as folders from './folders.js';
 import { isPhotoName } from './folders.js';
@@ -37,7 +35,7 @@ import { buildLibrary } from './library.js';
 import { ring, fmtBytes } from './ring.js';
 import { openShare } from './share.js';
 import { paintAvatar, prefs, savePrefs } from './account.js';
-import { cameraKey, learnCamera, fitPhoto, blendLooks } from './camera-match.js';
+import { matchPhoto, matchCrisp, JPEG_LONG, averageLook, storedLook, isColour, cameraKey } from './camera-match.js';
 import { measure as measureLook, matchTo } from './consistent.js';
 import { features as styleFeatures, predict as predictStyle, nested as nestedSettings, TONE as STYLE_TONE, LOOK as STYLE_LOOK, MIN_EXAMPLES } from './style.js';
 import { buildAccountPage } from './account-page.js';
@@ -150,7 +148,7 @@ const app = {
   // ------------------------------------------------------------ edits
   set(path, v) { edits.set(path, v); if (this.state.sliding) perf.dragInput(); this.requestRender(); },
   // The camera's built-in lens correction for the open photo (src/lens.js), or null.
-  lensProfile() { return this.images[this.cur]?.lensProfile || null; },
+  lensProfile() { return lensOf(this.images[this.cur]); },
 
   commit() { edits.commit(); },
   // Replaces the whole edit; see replace() in src/edit.js for the options.
@@ -286,7 +284,7 @@ const app = {
     srCache = { key, image };
     return image;
   },
-  srLimit: () => (isMobileApp ? 16_777_216 : 120_000_000),
+  srLimit: () => 120_000_000,
   srMaxScale(image) { return maxScale(image.width, image.height, this.srLimit()); },
   // ...enlarged or restored, and added to the library as a new photo next to the original.
   // Rendered now (one quick pass), enhanced as a background job (jobs.js) so editing stays smooth.
@@ -562,7 +560,7 @@ const app = {
 
   renderNow() {
     const E = this.engine;
-    if (!this.img || !E?.L || developer.borrowed) return;
+    if (!this.img || !E?.L || this.held || developer.borrowed) return;
     const tFrame = performance.now();
     const d = DPR();
     const cw = Math.max(1, Math.round(viewer.clientWidth * d)), ch = Math.max(1, Math.round(viewer.clientHeight * d));
@@ -1047,6 +1045,7 @@ async function importItems(items, opts = {}) {
       const d = await decodeFile(file, { screen: app.engine?.previewLong || 2560 });
       e.bitmap = d.bitmap;
       e.reduced = !!d.reduced;
+      e.camJpeg = !!d.rawPreview;
       e.kind = d.kind;
       e.raw = !!d.raw;
       if (d.linear) { e.linear = d.linear; e.meta = d.linear.meta; }
@@ -1411,60 +1410,6 @@ async function originalFile(e) {
   return e.file || (await catalog.getFile(e.id)) || (e.src ? await folders.fileFor(e.src) : null);
 }
 
-// Match my camera: learn the camera's colour from up to 12 of its RAWs in the library (the photo
-// being edited first), keep it in prefs per camera, and turn it on for this photo.
-const CAM_PHOTOS = 8;   // more adds little: the fit settles by about six photos
-app.cameraMatch = {
-  key: () => app.engine?.camKey || null,
-  info: () => camLook(app.engine?.camKey),
-  busy: false,
-  async learn() {
-    const key = app.engine?.camKey, cur = app.images[app.cur];
-    if (!key || this.busy) return;
-    this.busy = true; app.refreshPanel();
-    try {
-      const same = app.images.filter((e) => e !== cur && e.raw && cameraKey(e.meta) === key);
-      const unknown = app.images.filter((e) => e !== cur && e.raw && !e.meta);
-      const files = [];
-      for (const e of [cur, ...same, ...unknown]) {
-        if (files.length >= CAM_PHOTOS) break;
-        const f = await originalFile(e).catch(() => null);
-        if (f) files.push(f);
-      }
-      app.toast(`Learning your ${key}’s color from ${files.length} photo${files.length === 1 ? '' : 's'}…`);
-      // Each file is read once (its RAW and its camera JPEG come from the same bytes), the next one
-      // while this one develops.
-      const reads = new Map();
-      const read = (f) => { if (!reads.has(f)) reads.set(f, readable(f).catch(() => f)); return reads.get(f); };
-      read(files[0]);
-      // Each RAW rendered with default settings on the editor's engine (borrowed: the viewer
-      // holds still), exactly as the editor would show it, from a small develop (800 px: the fit
-      // looks at 160 px). With its preview: the scene statistics the editor renders with come from it.
-      const render = async (file) => {
-        const f = await read(file), next = files[files.indexOf(file) + 1];
-        if (next) read(next);
-        const s = await developer.open({ raw: true }, { file: f, rawOpts: { half: 1, background: true, long: 800 } });
-        try {
-          if (s.camKey !== key) return null;
-          const p = { ...defaultParams(s.aspect), profile: 'color' }, w = 640, h = Math.round(w / s.aspect);
-          return { data: await s.render(p, w, h), w, h };
-        } finally { s.close(); }
-      };
-      const cameraJpeg = async (file) => { const f = await read(file); reads.delete(file); return decodeCameraJpeg(f, 640); };
-      const r = await learnCamera(files, { render, decodeFile: cameraJpeg }, (x) => { if (x < 1) app.toast(`Learning your ${key}’s color… ${Math.round(x * files.length) + 1} of ${files.length}`); });
-      if (!r) { app.toast('Not enough to learn from: these RAWs have no full-size camera JPEG inside'); return; }
-      prefs.cameraLooks = { ...prefs.cameraLooks, [key]: { ...r, at: Date.now(), base: RAW_BASE } };
-      savePrefs();
-      app.set('cameraLook', true); app.commit();
-      const gain = Math.round((1 - r.err[1] / r.err[0]) * 100);
-      app.toast(`Learned from ${r.photos} photo${r.photos === 1 ? '' : 's'}${gain > 0 ? `: ${gain}% closer to the camera’s JPEGs` : ': Rembrandt already matches this camera closely'}`);
-    } finally {
-      await restoreEngine();
-      this.busy = false; app.refreshPanel(); app.requestRender();
-    }
-  },
-};
-
 // The working size for this graphics card: the largest whose full-quality frame (MAIN at the
 // preview size) stays under about 90 ms and whose frame while dragging (half that size) under about
 // 25 ms. Timed once per graphics card and remembered.
@@ -1485,56 +1430,62 @@ function autoPreviewLong(engine) {
   // Drawing on the CPU (no graphics driver for the browser or the system's web view): everything is
   // many times slower, so say so once.
   if (/llvmpipe|softpipe|swiftshader|basic render|software/i.test(gpu)) {
-    setTimeout(() => app.toast('This computer is drawing without its graphics card, so editing is slow. Updating the graphics driver usually fixes it.', { ms: 10000 }), 2500);
+    setTimeout(() => app.toast('Drawing without the graphics card, so editing is slow. Updating its driver usually fixes it.', { ms: 6000 }), 2500);
   }
   return pick;
 }
 
-// A learned camera look corrects Rembrandt's own RAW rendering, so it only applies to the rendering it
-// was learned on; RAW_BASE changes with that rendering (0.3.16: the RGB tone curve) and older looks
-// are then learned again.
-const RAW_BASE = 2;
-const camLook = (key) => { const l = key && prefs.cameraLooks?.[key]; return l && (l.base || 1) === RAW_BASE ? l : null; };
-const photoLookOf = (e) => (e?.camLook && e.camLook.base === RAW_BASE ? e.camLook.look : null);
-
-// Camera Matching: once a RAW has developed, Rembrandt's rendering of it (Rembrandt Color, no edits)
-// is compared with the JPEG the camera made of the same shot, and the difference (tone curve,
-// saturation and hue per colour) is kept with the photo. Each fit also builds up the camera's own look
-// for photos whose file has no JPEG big enough. Once per photo; a few hundred milliseconds.
-async function matchCameraJpeg(e) {
-  if (!e?.raw || photoLookOf(e) || e.camLookTried) return;
-  e.camLookTried = true;
-  let bm = null;
-  try {
-    const f = e.file || await originalFile(e);
-    bm = f && (await decodeCameraJpeg(f, 640))?.bitmap;
-    if (!bm || app.images[app.cur] !== e || !app.img) return;
-    const p = { ...defaultParams(app.img.aspect), profile: 'color' };
-    const img = await app.renderSmallAsync(p, 640, 'camera');
-    if (!img || app.images[app.cur] !== e) return;
-    const r = fitPhoto({ data: img.data, w: img.width, h: img.height }, bm);
-    if (!r) return;
-    e.camLook = { ...r, base: RAW_BASE };
-    photos.update(e, { camLook: e.camLook }).catch(() => {});
-    rememberCameraLook(cameraKey(e.linear?.meta || e.meta), r);
-    perf.mark('camera-match', { before: r.err[0], after: r.err[1] });
-    if (app.images[app.cur] === e) {
-      app.engine.photoLook = r.look;
-      if (app.params?.profile === 'camera') { app.requestRender(); saveThumb(); }
-      app.refreshPanel();
-    }
-  } catch (err) { console.warn('camera matching', err); } finally { bm?.close?.(); }
+// Camera Matching (src/camera-match.js): a RAW is matched to its camera JPEG once per session, the first
+// time it is on the engine, before it is shown. What that takes from the file (the JPEG, small, and the
+// lens's profile) is read first, as it takes time; the matching itself then runs in one go.
+async function readyToMatch(e, lin, file) {
+  if (!lin || (e.matched && (e.matched.full || lin.half))) return null;
+  const f = file || e.file || await originalFile(e).catch(() => null);
+  const [cam] = await Promise.all([
+    e.camJpeg && e.bitmap ? jpegPixels(e.bitmap, JPEG_LONG) : f && decodeCameraJpeg(f, JPEG_LONG),
+    (async () => {
+      if (e.lensProfile === undefined) e.lensProfile = f ? await readLensProfile(f).catch(() => null) : null;
+      const meta = lin.meta?.lens ? lin.meta : e.meta;
+      if (!e.lensProfile && meta?.lens) e.lensProfile = await lensfunProfile(meta).catch(() => null);
+    })(),
+  ]);
+  return cam ? { cam } : null;
 }
-// The camera's look: an average over its last dozen photos. One learned by hand (Match my camera)
-// is kept as it is.
-function rememberCameraLook(key, r) {
-  if (!key) return;
-  const cur = camLook(key);
-  if (cur && !cur.auto) return;
-  const n0 = cur ? Math.min(cur.photos || 1, 11) : 0;
-  const look = n0 ? blendLooks(cur.look, n0, r.look, 1) : r.look;
-  prefs.cameraLooks = { ...prefs.cameraLooks, [key]: { look, photos: n0 + 1, err: r.err, at: Date.now(), base: RAW_BASE, auto: true } };
-  savePrefs();
+function applyMatch(e, lin, ready, key) {
+  const E = app.engine;
+  if (lin && ready) {
+    const t0 = performance.now(), aspect = lin.w / lin.h, plain = { ...defaultParams(aspect), profile: 'standard' }, matched = defaultParams(aspect);
+    const render = (p, w, h) => ({ data: E.readPixels(p, w, h, { ...outputMatsFor(p, aspect, w, h), scale: h / p.geometry.crop.h, cropTest: true }), w, h });
+    const fresh = !e.matched;
+    try {
+      if (fresh) {
+        const w = Math.round(aspect >= 1 ? 600 : 600 * aspect), h = Math.round(aspect >= 1 ? 600 / aspect : 600);
+        e.matched = matchPhoto((lens) => { E.setLensProfile({ matched: lens }); return render(plain, w, h); }, ready.cam, e.lensProfile);
+      }
+      // Again when the full-size develop arrives: it holds more detail than the half-size one.
+      if (e.matched.look) {
+        E.setLensProfile(lensOf(e));
+        E.photoLook = e.matched.look;
+        matchCrisp((w, h) => render(matched, w, h), ready.cam, e.matched.look, aspect);
+      }
+    } catch (err) { console.warn('camera matching', err); }
+    e.matched ||= { look: null };
+    e.matched.full = !lin.half;
+    if (fresh && e.matched.look && key && isColour(ready.cam)) { prefs.cameraLooks = { ...prefs.cameraLooks, [key]: averageLook(prefs.cameraLooks?.[key]?.v === 3 ? prefs.cameraLooks[key] : null, e.matched.look) }; savePrefs(); }
+    perf.mark('camera-match', { ms: Math.round(performance.now() - t0), before: e.matched.look?.err[0], after: e.matched.look?.err[1] });
+  }
+  if (lin && !ready) e.matched ||= { look: null, full: true };   // no JPEG in the file: not looked for again
+  E.photoLook = lin ? e.matched?.look || null : null;
+  E.setLensProfile(lin ? lensOf(e) : null);
+}
+// The lens profile the engine and the panel see: the lens's own, and the framing of the camera's JPEG.
+const lensOf = (e) => (e?.matched?.lens !== undefined ? { source: null, defaultOn: false, ...e.lensProfile, matched: e.matched.lens } : e?.lensProfile || null);
+const usualLooks = new WeakMap();
+function usualLook(key) {
+  const s = key && prefs.cameraLooks?.[key];
+  if (!s) return null;
+  if (!usualLooks.has(s)) usualLooks.set(s, storedLook(s));
+  return usualLooks.get(s);
 }
 
 // Developed RAWs of photos you just left stay in memory, within a budget, so going back to one is
@@ -1590,24 +1541,26 @@ function computeStats(sample) {
 }
 
 const fmtShutter = (t) => (t >= 1 ? `${+t.toFixed(1)} s` : `1/${Math.round(1 / t)} s`);
+// Two short lines under the histogram: the camera, then how the shot was taken (which one line cut off).
 function describe(e, w, h) {
-  const m = e.meta;
-  const parts = [`${w} × ${h}`, e.kind || ''];
+  const m = e.meta, shot = [];
+  const parts = [m?.model ? [m.make, m.model].filter(Boolean).join(' ') : '', `${w} × ${h}`, e.kind || ''];
   if (m) {
-    parts.push([m.make, m.model].filter(Boolean).join(' '));
-    if (m.focal) parts.push(`${Math.round(m.focal)} mm`);
-    if (m.aperture) parts.push(`f/${+m.aperture.toFixed(1)}`);
-    if (m.shutter) parts.push(fmtShutter(m.shutter));
-    if (m.iso) parts.push(`ISO ${Math.round(m.iso)}`);
+    if (m.focal) shot.push(`${Math.round(m.focal)} mm`);
+    if (m.aperture) shot.push(`f/${+m.aperture.toFixed(1)}`);
+    if (m.shutter) shot.push(fmtShutter(m.shutter));
+    if (m.iso) shot.push(`ISO ${Math.round(m.iso)}`);
   } else if (e.raw) parts.push('camera preview');
-  return parts.filter(Boolean).join(' · ');
+  return [parts.filter(Boolean).join(' · '), shot.join('  ')];
 }
 
 // Points the engine at the best source we have for `e`: developed RAW data if available,
 // otherwise the decoded bitmap (JPEG/PNG/…, or a RAW's embedded preview).
 async function applySource(e) {
   const end = perf.begin('upload');
-  try { return await applySourceNow(e); } finally { end(); }
+  // The view keeps its last frame until the new source is ready (matched to the camera's JPEG).
+  app.held = (app.held || 0) + 1;
+  try { return await applySourceNow(e); } finally { app.held--; end(); app.requestRender(); }
 }
 async function applySourceNow(e) {
   const lin = e.linear;
@@ -1624,36 +1577,22 @@ async function applySourceNow(e) {
     else { g.crop.cx *= k; g.crop.w *= k; g.crop = fitCrop(g.crop, aspect, g); }
   }
   if (app.img) app.img.aspect = aspect;
+  const ready = await readyToMatch(e, lin);
+  if (app.images[app.cur] !== e) return;
   await app.engine.setImage(lin ? { kind: 'linear', data: lin.data, w, h, gain: lin.gain } : { kind: 'display', bitmap: e.bitmap }, e.stats);
   const camKey = lin ? cameraKey(lin.meta || e.meta) : null;
-  if (camKey !== app.engine.camKey) { app.engine.camKey = camKey; app.refreshPanel?.(); }
-  app.engine.photoLook = lin ? photoLookOf(e) : null;
-  app.engine.setLensProfile(e.lensProfile);
-  // Built-in lens corrections are read once per photo, straight from the RAW file.
-  if (e.raw && e.lensProfile === undefined) {
-    e.lensProfile = null;
-    originalFile(e).then(readLensProfile).then((prof) => {
-      e.lensProfile = prof || e.lensProfile;
-      if (prof && app.images[app.cur] === e) { app.engine.setLensProfile(prof); app.requestRender(); app.refreshPanel(); }
-    }).catch(() => {});
-  }
+  app.engine.camKey = camKey;
+  applyMatch(e, lin, ready, camKey);
+  if (app.panel) app.refreshPanel();
   // Photos imported before EXIF was read: pick up their camera details and date taken now.
   if (!e.raw && !e.meta && e.file && !e.exifTried) {
     e.exifTried = true;
     readExif(e.file).then((m) => { if (m) photos.update(e, { meta: m }); }).catch(() => {});
   }
-  // No built-in correction: look the lens up in Lensfun once its name is known (after the RAW decode).
-  if (e.raw && e.meta?.lens && !e.lensProfile && !e.lensfunTried) {
-    e.lensfunTried = true;
-    lensfunProfile(e.meta).then((prof) => {
-      if (!prof || e.lensProfile) return;
-      e.lensProfile = prof;
-      if (app.images[app.cur] === e) { app.engine.setLensProfile(prof); app.requestRender(); app.refreshPanel(); }
-    }).catch(() => {});
-  }
   ai.bind(app.engine, e);
   if (app.params) await loadBackground(app.params);
-  $('info').textContent = describe(e, w, h);
+  const [about, shot] = lin?.half && e.w ? describe(e, e.w, e.h) : describe(e, w, h);   // the photo's own size while only half is developed
+  $('info').replaceChildren(el('span', { title: about }, about), ...(shot ? [el('span', { class: 'info-shot', title: e.meta.lens || '' }, shot)] : []));
   $('rawBadge').hidden = !e.rawBusy;
 }
 
@@ -1729,10 +1668,8 @@ function developRaw(e, { now = false } = {}) {
       e.linear = lin;
       await applySource(e);
       app.requestRender();
-      if (half) matchCameraJpeg(e);
       if (half) {
         saveThumb();
-        if (!lin.meta.timing?.cached) app.toast(`RAW developed with LibRaw in ${(lin.meta.decodeMs / 1000).toFixed(1)} s`);
         prefetchNeighbours();
       }
       if (small) developRaw(e, { now: !!e.fullReady });
@@ -1807,7 +1744,7 @@ const AHEAD_MAX = 200;
 const ahead = { queue: [], queued: new Set(), running: false };
 const aheadVersion = () => window.LUMEN_BUILD?.version || 'dev';
 function developAheadLater(list, { restart = false } = {}) {
-  if (!window.__TAURI_INTERNALS__ || isMobileApp) return;
+  if (!window.__TAURI_INTERNALS__) return;
   let n = 0;
   for (const e of list) {
     if (n >= AHEAD_MAX) break;
@@ -1891,6 +1828,7 @@ async function select(i) {
       if (app.images[app.cur] !== e) { d.bitmap?.close?.(); return; }
       e.bitmap = d.bitmap;
       e.reduced = !!d.reduced;
+      e.camJpeg = !!d.rawPreview;
       e.kind = d.kind;
       e.raw = !!d.raw;
       if (d.linear) { e.linear = d.linear; e.meta = d.linear.meta; }
@@ -2821,14 +2759,8 @@ const developer = createDeveloper({
     };
   },
   stats: computeStats,
-  photoLook: (e) => photoLookOf(e),
-  // Built-in lens corrections from the RAW, else Lensfun once the lens is known.
-  async lens(e, d) {
-    if (!d.linear) return e.lensProfile || null;
-    if (e.lensProfile === undefined) e.lensProfile = await readLensProfile(d.file).catch(() => null);
-    if (!e.lensProfile && d.meta?.lens) e.lensProfile = await lensfunProfile(d.meta).catch(() => null);
-    return e.lensProfile;
-  },
+  prepareLook: (e, d) => readyToMatch(e, d.linear, d.file),
+  applyLook: (e, d, ready) => applyMatch(e, d.linear, ready, d.camKey),
   async prepare(work, params) {
     const d = work.decoded;
     if (!work.tmp) { work.tmp = { bitmap: d.bitmap, linear: d.linear, sample: d.sample, ai: work.photo.ai }; ai.bind(app.engine, work.tmp); }
@@ -2842,12 +2774,10 @@ const developer = createDeveloper({
 
 // The engine renders effective settings (switched-off groups use their defaults).
 let canvasBg = [0.08, 0.08, 0.09];
-// `camKey`: the camera of the photo on the engine; its learned look (Match my camera) is applied
-// when the photo has it on.
-// Camera Matching (the default profile for RAWs) uses the photo's own look, fitted to its camera JPEG,
-// and until that's ready (or when the file's JPEG is too small) the camera's, from photos fitted before.
+// Camera Matching (the default profile for RAWs) uses the photo's own look, matched to its camera JPEG,
+// or the camera's usual one (from photos matched before) when the file has no JPEG to match.
 const withCam = (eng, p) => {
-  const look = p?.cameraLook ? camLook(eng.camKey)?.look : p?.profile === 'camera' ? (eng.photoLook || camLook(eng.camKey)?.look) : null;
+  const look = p?.profile === 'camera' ? eng.photoLook || usualLook(eng.camKey) : null;
   return look ? { ...p, _camLook: look } : p;
 };
 // Looks (looks.js): a built-in look's table is made the first time it's used; an imported .cube
@@ -3282,7 +3212,6 @@ const accountHooks = {
   freeDeviceSpace,
 };
 $('btnAccount').addEventListener('click', (e) => popMenu(e.currentTarget, [
-  isMobileApp && !isUnlocked() ? { label: 'Unlock Rembrandt', icon: 'sparkle', onClick: () => setMode('account', 'unlock') } : null,
   backendConfigured() ? { label: `Cloud sync · ${cloud.cloud.signedIn ? 'On' : 'Off'}`, icon: 'cloud', onClick: () => setMode('account', 'cloud') } : null,
   { label: 'Preferences', icon: 'gear', onClick: () => setMode('account', 'prefs') },
   { label: 'Storage', icon: 'laptop', onClick: () => setMode('account', 'storage') },
@@ -3361,7 +3290,7 @@ async function openFromDisk(entries, opts = {}) {
 // Desktop: photos the app was asked to open (Open With, the Dock icon, another app's "Edit in…").
 function watchOpenedFiles() {
   const t = window.__TAURI_INTERNALS__;
-  if (!t || isMobileApp) return;
+  if (!t) return;
   let busy = false;
   const check = async () => {
     if (busy) return;
@@ -3516,7 +3445,6 @@ function boot() {
   watchDesktopSignIn();
   watchOpenedFiles();
   startUpdateChecks();
-  if (isMobileApp) refreshUnlock();
   canvasBg = cssRGB('--canvas');
   onThemeChange(() => {
     canvasBg = cssRGB('--canvas');
@@ -3607,8 +3535,6 @@ function boot() {
     setMode(app.images.length ? 'library' : 'edit');
     startSync().then(async () => {
       if (app.images.length && app.view.mode === 'edit' && !app.img) setMode('library');
-      // Phone: renewals, upgrades and purchases on another phone reach the account.
-      if (isMobileApp && cloud.cloud.signedIn && await syncStoreSubscriptions().catch(() => 0)) { await startSync(); paintTopAvatar(); }
     });
   });
 }
